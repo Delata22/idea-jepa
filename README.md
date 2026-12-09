@@ -18,7 +18,7 @@ reason over them at the sentence level, and then express them in words?
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
-  <img alt="Idea-JEPA architecture: each sentence is encoded by E into an idea of 4 key/value slots; the oldest ideas are written once into a delta-rule memory, the last two are attended directly by the causal predictor P, which predicts the next idea; a JEPA loss compares it with the idea of the true next sentence encoded by an EMA copy of E, and a local erasing decoder D turns the predicted idea into words." src="docs/architecture-light.svg" width="100%">
+  <img alt="Idea-JEPA architecture: each sentence is encoded by E into an idea of 4 key/value slots; the slots of every past idea are written once into a delta-rule memory, and the last two ideas are also attended directly by the causal predictor P, which predicts the next idea; a JEPA loss compares it with the idea of the true next sentence encoded by an EMA copy of E, and a local decoder D turns the predicted idea into words." src="docs/architecture-light.svg" width="100%">
 </picture>
 
 *A shortened bAbI task 2 story. The fact that Mary carries the football (Z₁) is outside the 2-idea window, so P has
@@ -28,8 +28,8 @@ to read it from the memory to answer.*
 |---|---|
 | **Idea Z** | `r` key/value slots `(k_i, v_i)`, with `‖k_i‖ = 1`: a tensor-product representation `Z = Σ v_i k_iᵀ` (role → content). Roles are *not* labelled; they are learned. |
 | **Encoder E** | Bidirectional transformer over a sentence's tokens, then `r` learned queries cross-attend to it (Perceiver-style), giving the slots. |
-| **Predictor P** | Causal transformer over *slot tokens* only (it never sees a word). It attends directly to the **last 2 ideas**; everything older goes through a **delta-rule memory** `S ← S(I − β k kᵀ) + β v kᵀ`, written once per idea and read at every layer. |
-| **Decoder D** | Sees only the current sentence's tokens (+ 3 tokens of context) and the predicted idea. It reads the slots by attention and, after each word, **erases** from the slots what that word expressed: `v_i ← v_i − g·a_i·(eᵀv_i)·e`. Everything it knows about the story has to go through the idea. |
+| **Predictor P** | Causal transformer over *slot tokens* only (it never sees a word). Its attention only sees the **last 2 ideas**. Each layer also has its own **delta-rule memory** `S ← S(I − β k kᵀ) + β v kᵀ` over all past slot tokens: each slot of each idea is written once (k, v and β are learned projections of its hidden state), and every slot token reads it. Ideas older than the window are reachable only through this memory. |
+| **Decoder D** | Sees only the current sentence's tokens (+ 3 tokens of context) and the predicted idea, which it reads by gated attention over the slots. Everything it knows about the story has to go through the idea. |
 
 **Training (no labels from the data generator).** E, P and D are trained jointly from scratch with:
 
@@ -38,6 +38,8 @@ to read it from the memory to answer.*
 - `L_jepa`: distance between the predicted idea and the target idea from an EMA copy of E (stop-gradient), as in I-JEPA;
 - anti-collapse terms: VICReg on the ideas of a batch, and InfoNCE with positives made by dropout (two views of the same
   sentence) and negatives from other stories.
+
+**What did not work: erasure.** The first design had the decoder *erase* from the slots what each word had expressed (`v_i ← v_i − g·a_i·(eᵀv_i)·e`), so that an idea would be "used up" once said. On the synthetic language of stage 1 this failed: the apparent exhaustion was an artefact (words erased a constant offset of the slots, not their content); once the offset was removed, a loss forcing exhaustion destroyed the information or made the model stop using the idea; without that loss, erasure did not emerge (about 96 % of the slot norm left at the end of a sentence), and removing it did not change the loss. It is disabled (`erase: none`) in every bAbI model. The code is still in `src/` and `configs/`.
 
 **What made it work on bAbI** (measured in ablations during development): a short window plus a delta memory instead of full
 attention over all past ideas (full attention memorises the training stories: 100 % train, flat validation), and depth
@@ -128,7 +130,7 @@ historically lost to attention as data grows, so this is the decisive next test.
   bAbI in 2017.
 - Published concept-level models freeze a pretrained sentence encoder; here E, P and D are learned jointly from scratch.
 
-The combination (key/value idea slots + delta memory at the idea level + JEPA/EMA target + erasing local decoder) is,
+The combination (key/value idea slots + delta memory at the idea level + JEPA/EMA target + local decoder that sees the story only through the idea) is,
 as far as I could check, not published; the individual mechanisms are.
 
 ## Reproduce
@@ -150,7 +152,7 @@ any key can be overridden with `--set section.key=value`.
 ## Repository layout
 
 ```
-src/ideajepa/    model (encoder, predictor + delta memory, erasing decoder, baselines), losses, data, training
+src/ideajepa/    model (encoder, predictor + delta memory, decoder (with the disabled erasure option), baselines), losses, data, training
 configs/         one YAML per experiment, with inheritance (base:); bAbI: babi_min, babi_b0_small, babi_b3_small
 scripts/         data download and preparation, bAbI evaluation, diagnostics (memory probes, error breakdowns), tables
 tests/           unit tests (erasure invariants, causality masks, memory rule, checkpoint resume, ...)
@@ -160,7 +162,7 @@ runs/            checkpoints, logs and evaluation outputs (created by the script
 
 ## Project history
 
-The project went through a synthetic toy language (stage 1: does the erasing decoder work at all?), a synthetic
+The project went through a synthetic toy language (stage 1: does the erasing decoder work at all? No, see above), a synthetic
 "reasoning" generator (v2) where the idea level was compared with strong token-level references, a Path-Star planning
 side study, and then public data, starting with bAbI. Many early positive results did not survive tuned baselines or
 more seeds; only the bAbI results above are claimed. The code for the earlier stages (synthetic generators, Path-Star,
